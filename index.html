@@ -1618,66 +1618,84 @@
         }
 
         // Handle Login Submit
-        document.getElementById('login-form').addEventListener('submit', function(e) {
-            e.preventDefault();
-            const email = document.getElementById('login-email').value.trim();
-            const mobile = document.getElementById('login-mobile').value.trim();
-            const selectedRole = isSecretAdminMode ? 'admin' : 'student';
+document.getElementById('login-form').addEventListener('submit', async function(e) {
+    e.preventDefault();
 
-            const prefix = email.split('@')[0] || 'Student';
-            const shortName = prefix.charAt(0).toUpperCase() + prefix.slice(1, 12);
+    const email = document.getElementById('login-email').value.trim();
+    const password = document.getElementById('login-password').value;
+    const mobile = document.getElementById('login-mobile').value.trim();
 
-            appState.currentUser = {
-                name: selectedRole === 'admin' ? 'Admin' : shortName,
-                email: email,
-                mobile: mobile,
-                role: selectedRole
-            };
+    try {
+        if (!window.lmsFirebaseLogin) {
+            throw new Error('Firebase Login is not initialized.');
+        }
 
-            if (selectedRole === 'student' && !appState.top10.some(s => s.email === email)) {
-                appState.top10.push({
-                    rank: appState.top10.length + 1,
-                    name: `${shortName} (You)`,
-                    email: email,
-                    score: `${appState.overallProgress}%`,
-                    badge: String(appState.top10.length + 1),
-                    isMe: true
-                });
-            }
+        const userCredential = await window.lmsFirebaseLogin(email, password);
+        const user = userCredential.user;
 
-            showToast(`Welcome, ${appState.currentUser.name}!`, 'success');
-            switchView('dashboard');
-        });
+        const prefix = email.split('@')[0] || 'Student';
+        const shortName = prefix.charAt(0).toUpperCase() + prefix.slice(1, 12);
 
+        appState.currentUser = {
+            name: shortName,
+            email: user.email,
+            mobile: mobile,
+            role: 'student'
+        };
+
+        showToast('Welcome, ' + shortName + '!', 'success');
+        switchView('dashboard');
+
+    } catch (error) {
+        console.error('Login Error:', error);
+        showToast(error.message || 'Login failed.', 'error');
+    }
+});
         // Handle Register Submit
-        document.getElementById('register-form').addEventListener('submit', function(e) {
-            e.preventDefault();
-            const email = document.getElementById('reg-email').value.trim();
-            const mobile = document.getElementById('reg-mobile').value.trim();
-            const prefix = email.split('@')[0] || 'Student';
-            const shortName = prefix.charAt(0).toUpperCase() + prefix.slice(1, 12);
+document.getElementById('register-form').addEventListener('submit', async function(e) {
+    e.preventDefault();
 
-            appState.currentUser = {
-                name: shortName,
+    const email = document.getElementById('reg-email').value.trim();
+    const password = document.getElementById('reg-password').value;
+    const mobile = document.getElementById('reg-mobile').value.trim();
+
+    try {
+        if (!window.lmsFirebaseRegister) {
+            throw new Error('Firebase Register is not initialized.');
+        }
+
+        const userCredential = await window.lmsFirebaseRegister(email, password);
+        const user = userCredential.user;
+
+        const prefix = email.split('@')[0] || 'Student';
+        const shortName = prefix.charAt(0).toUpperCase() + prefix.slice(1, 12);
+
+        appState.currentUser = {
+            name: shortName,
+            email: user.email,
+            mobile: mobile,
+            role: 'student'
+        };
+
+        if (!appState.top10.some(s => s.email === email)) {
+            appState.top10.push({
+                rank: appState.top10.length + 1,
+                name: `${shortName} (You)`,
                 email: email,
-                mobile: mobile,
-                role: 'student'
-            };
+                score: '0%',
+                badge: String(appState.top10.length + 1),
+                isMe: true
+            });
+        }
 
-            if (!appState.top10.some(s => s.email === email)) {
-                appState.top10.push({
-                    rank: appState.top10.length + 1,
-                    name: `${shortName} (You)`,
-                    email: email,
-                    score: '0%',
-                    badge: String(appState.top10.length + 1),
-                    isMe: true
-                });
-            }
+        showToast('Registration successful!', 'success');
+        switchView('dashboard');
 
-            showToast('Registration successful! Logged into LMS V1.', 'success');
-            switchView('dashboard');
-        });
+    } catch (error) {
+        console.error('Register Error:', error);
+        showToast(error.message || 'Registration failed.', 'error');
+    }
+});
 
         function logout() {
             showToast('Logged out successfully.', 'info');
@@ -3956,12 +3974,14 @@
     </div>
 
 
-<script type="module">
-  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-  import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-  import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-
-  const firebaseConfig = {
+import {
+  getAuth,
+  signInAnonymously,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";  const firebaseConfig = {
   apiKey: "AIzaSyBTlus9vd6N8cRiqVVz_bgAqzlpCzUtNXk",
   authDomain: "my-lms-dm.firebaseapp.com",
   projectId: "my-lms-dm",
@@ -3973,7 +3993,13 @@
   const fbApp = initializeApp(firebaseConfig);
   const db = getFirestore(fbApp);
   const auth = getAuth(fbApp);
-  const sharedDocRef = doc(db, "lms_v1_shared", "main_state");
+    window.lmsFirebaseLogin = async (email, password) => {
+    return await signInWithEmailAndPassword(auth, email, password);
+};
+    window.lmsFirebaseRegister = async (email, password) => {
+    return await createUserWithEmailAndPassword(auth, email, password);
+};
+    const sharedDocRef = doc(db, "lms_v1_shared", "main_state");
 
   let isApplyingRemoteSync = false;
   let saveDebounceTimer = null;
