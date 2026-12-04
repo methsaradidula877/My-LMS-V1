@@ -3973,7 +3973,10 @@ document.getElementById('register-form').addEventListener('submit', async functi
         </div>
     </div>
 <script type="module">
-import {
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+
+import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import {
   getAuth,
   signInAnonymously,
   createUserWithEmailAndPassword,
