@@ -4115,9 +4115,11 @@ import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/f
     });
   }
 
-  signInAnonymously(auth)
-    .then(() => attachRealtimeListener())
-    .catch(() => attachRealtimeListener());
+  onAuthStateChanged(auth, (user) => {
+  if (user) {
+    attachRealtimeListener();
+  }
+});
 </script>
 
 <script>
