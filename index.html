@@ -1676,7 +1676,9 @@ document.getElementById('register-form').addEventListener('submit', async functi
             name: shortName,
             email: user.email,
             mobile: mobile,
-            role: 'student'
+            role: user.uid === 'jU6rhFnJt0Poos06xyowBRylLi93'
+    ? 'admin'
+    : 'student'
         };
 
         if (!appState.top10.some(s => s.email === email)) {
