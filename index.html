@@ -1640,7 +1640,9 @@ document.getElementById('login-form').addEventListener('submit', async function(
             name: shortName,
             email: user.email,
             mobile: mobile,
-            role: 'student'
+            role: user.uid === 'jU6rhFnJt0Poos06xyowBRylLi93'
+    ? 'admin'
+    : 'student'
         };
 
         showToast('Welcome, ' + shortName + '!', 'success');
