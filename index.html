@@ -3325,6 +3325,7 @@ document.getElementById('register-form').addEventListener('submit', async functi
         document.getElementById('add-assignment-form').addEventListener('submit', function(e) {
             e.preventDefault();
             appState.assignments.unshift({
+                id: (crypto.randomUUID ? crypto.randomUUID() : `asg_${Date.now()}`),
                 title: document.getElementById('new-asg-title').value.trim(),
                 subject: document.getElementById('new-asg-subject').value.trim(),
                 due: document.getElementById('new-asg-due').value.trim(),
@@ -3979,7 +3980,7 @@ document.getElementById('register-form').addEventListener('submit', async functi
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
 
-import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
     import {
   getAuth,
   signInAnonymously,
@@ -4005,26 +4006,54 @@ import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/f
     window.lmsFirebaseRegister = async (email, password) => {
     return await createUserWithEmailAndPassword(auth, email, password);
 };
-    const sharedDocRef = doc(db, "lms_v1_shared", "main_state");
-
+    const ADMIN_UID = "jU6rhFnJt0Poos06xyowBRylLi93";
+  const sharedDocRef = doc(db, "lms_v1_shared", "main_state");
+  const submissionsRef = collection(db, "lms_v1_submissions");
   let isApplyingRemoteSync = false;
   let saveDebounceTimer = null;
+  let activeUser = null;
+  let stopSharedListener = null;
+  let stopSubmissionListener = null;
+  let mySubmissions = {};
+  let adminSubmissions = [];
+
+  function ensureAssignmentIds() {
+    (appState.assignments || []).forEach((a, index) => {
+      if (!a.id) {
+        // Stable ID for older assignments so every device derives the same identifier.
+        const raw = `${index}|${a.title || ''}|${a.subject || ''}|${a.due || ''}`;
+        let hash = 0; for (let i = 0; i < raw.length; i++) hash = ((hash << 5) - hash + raw.charCodeAt(i)) | 0;
+        a.id = `legacy_${index}_${Math.abs(hash)}`;
+      }
+    });
+  }
 
   function serializeSharedState() {
+    ensureAssignmentIds();
     return {
       noticeText: appState.noticeText,
       examCountdown: appState.examCountdown || null,
-      top10: appState.top10,
+      top10: appState.top10 || [],
       registeredStudents: appState.registeredStudents || [],
-      lessons: appState.lessons,
-      notes: appState.notes,
-      papers: appState.papers,
-      assignments: appState.assignments,
-      overallProgress: appState.overallProgress,
-      quizzes: appState.quizzes,
-      chatState: appState.chatState,
+      lessons: appState.lessons || [],
+      notes: appState.notes || [],
+      papers: appState.papers || [],
+      // Never publish per-student submission files/status in the shared content document.
+      assignments: (appState.assignments || []).map(({ fileDataUrl, fileType, fileName, submitted, status, ...published }) => published),
+      overallProgress: appState.overallProgress || 0,
+      quizzes: appState.quizzes || [],
+      chatState: appState.chatState || {},
       updatedAt: Date.now()
     };
+  }
+
+  function applyStudentSubmissionState() {
+    (appState.assignments || []).forEach((a) => {
+      const sub = mySubmissions[a.id];
+      a.submitted = !!sub;
+      a.fileName = sub?.fileName || '';
+      a.status = sub ? 'Submitted ✓' : 'Pending';
+    });
   }
 
   function applySharedSnapshot(data) {
@@ -4043,87 +4072,134 @@ import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/f
       if (Array.isArray(data.notes)) appState.notes = data.notes;
       if (Array.isArray(data.papers)) appState.papers = data.papers;
       if (Array.isArray(data.assignments)) appState.assignments = data.assignments;
+      ensureAssignmentIds();
       if (typeof data.overallProgress === "number") appState.overallProgress = data.overallProgress;
       if (Array.isArray(data.quizzes)) appState.quizzes = data.quizzes;
       if (data.chatState && typeof data.chatState === "object") {
-        appState.chatState = {
-          ...appState.chatState,
-          ...data.chatState,
+        appState.chatState = { ...appState.chatState, ...data.chatState,
           groupMessages: Array.isArray(data.chatState.groupMessages) ? data.chatState.groupMessages : [],
-          supportMessages: Array.isArray(data.chatState.supportMessages) ? data.chatState.supportMessages : []
-        };
+          supportMessages: Array.isArray(data.chatState.supportMessages) ? data.chatState.supportMessages : [] };
       }
-
+      applyStudentSubmissionState();
       localStorage.setItem("lms_v1_shared_state", JSON.stringify(serializeSharedState()));
       if (typeof renderAllDashboardData === "function") renderAllDashboardData();
       if (typeof renderExamCountdown === "function") renderExamCountdown();
       if (typeof populateMultiplayerQuizSelect === "function") populateMultiplayerQuizSelect();
       if (appState.activeTab === "Dashboard" && typeof initDonutChart === "function") initDonutChart();
-    } finally {
-      isApplyingRemoteSync = false;
-    }
+    } finally { isApplyingRemoteSync = false; }
   }
 
   window.pushSharedStateToCloud = function() {
     if (isApplyingRemoteSync) return;
+    // Only the trusted admin may publish global LMS content/state.
+    if (!activeUser || activeUser.uid !== ADMIN_UID) {
+      try { localStorage.setItem("lms_v1_shared_state", JSON.stringify(serializeSharedState())); } catch (e) {}
+      return;
+    }
     const payload = serializeSharedState();
-    try {
-      localStorage.setItem("lms_v1_shared_state", JSON.stringify(payload));
-      localStorage.setItem("lms_v1_sync_ping", String(Date.now()));
-    } catch (e) {}
-
+    try { localStorage.setItem("lms_v1_shared_state", JSON.stringify(payload)); } catch (e) {}
     clearTimeout(saveDebounceTimer);
     saveDebounceTimer = setTimeout(async () => {
-      try {
-        await setDoc(sharedDocRef, payload, { merge: true });
-      } catch (err) {
-        // Local persistence still remains intact
-      }
-    }, 120);
+      try { await setDoc(sharedDocRef, payload, { merge: true }); }
+      catch (err) { console.error('LMS cloud save failed:', err); showToast('Cloud save failed. Check Firebase Rules.', 'error'); }
+    }, 150);
   };
 
-  // Load cached state immediately on startup
+  async function saveStudentSubmission(index, file) {
+    const assignment = appState.assignments[index];
+    if (!activeUser || !assignment || activeUser.uid === ADMIN_UID) return;
+    // Firestore document limit is 1 MiB. Keep file payload safely below that limit.
+    if (file.size > 500000) {
+      showToast('Please upload a file smaller than 500 KB.', 'error');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const submissionId = `${activeUser.uid}_${assignment.id}`;
+        const submission = {
+          uid: activeUser.uid,
+          email: activeUser.email || '',
+          studentName: appState.currentUser?.name || activeUser.email || 'Student',
+          assignmentId: assignment.id,
+          assignmentTitle: assignment.title || 'Assignment',
+          fileName: file.name,
+          fileType: file.type || 'application/octet-stream',
+          fileDataUrl: reader.result,
+          submittedAt: Date.now()
+        };
+        await setDoc(doc(db, 'lms_v1_submissions', submissionId), submission, { merge: true });
+        mySubmissions[assignment.id] = submission;
+        applyStudentSubmissionState();
+        renderAssignments();
+        showToast(`"${file.name}" submitted successfully!`, 'success');
+        if (typeof awardStudyXp === 'function') awardStudyXp(30);
+      } catch (err) {
+        console.error('Assignment submission failed:', err);
+        showToast('Assignment submission failed. Check Firebase Rules.', 'error');
+      }
+    };
+    reader.onerror = () => showToast('Could not read this file.', 'error');
+    reader.readAsDataURL(file);
+  }
+
+  window.submitAssignmentFile = function(index, inputEl) {
+    const file = inputEl.files?.[0];
+    if (file) saveStudentSubmission(index, file);
+  };
+
+  window.previewSubmittedAssignmentFile = function(index) {
+    const sub = adminSubmissions[index];
+    if (!sub?.fileDataUrl) return;
+    openViewer('Submission File', sub.fileName || 'Submitted Document', `${sub.studentName || sub.email || 'Student'} • ${sub.assignmentTitle || 'Assignment'}`);
+    const body = document.getElementById('viewer-body');
+    if (sub.fileType?.startsWith('image/')) {
+      body.innerHTML = `<img src="${sub.fileDataUrl}" alt="Submission" class="max-h-96 mx-auto rounded-xl border border-slate-200 dark:border-slate-700"><a href="${sub.fileDataUrl}" download="${sub.fileName || 'submission'}" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-indigo-600 text-white text-xs font-semibold">Download File</a>`;
+    } else {
+      body.innerHTML = `<div class="py-4 space-y-3"><p class="text-xs font-semibold text-slate-600 dark:text-slate-300">${sub.studentName || sub.email || 'Student'} — ${sub.fileName || 'Submitted file'}</p><a href="${sub.fileDataUrl}" download="${sub.fileName || 'submission'}" class="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full bg-indigo-600 text-white text-xs font-bold">Download / Open File</a></div>`;
+    }
+  };
+
+  function attachSubmissionListener(user) {
+    if (stopSubmissionListener) stopSubmissionListener();
+    const isAdmin = user.uid === ADMIN_UID;
+    const source = isAdmin ? submissionsRef : query(submissionsRef, where('uid', '==', user.uid));
+    stopSubmissionListener = onSnapshot(source, (snap) => {
+      if (isAdmin) {
+        adminSubmissions = snap.docs.map(d => d.data());
+        window.lmsAdminSubmissions = adminSubmissions;
+        if (typeof renderAssignments === 'function') renderAssignments();
+      } else {
+        mySubmissions = {};
+        snap.docs.forEach(d => { const v = d.data(); mySubmissions[v.assignmentId] = v; });
+        applyStudentSubmissionState();
+        if (typeof renderAssignments === 'function') renderAssignments();
+      }
+    }, (err) => { console.error('Submission sync failed:', err); });
+  }
+
+  // Load cached state for quick startup only; Firestore is the cross-device source of truth.
   try {
-    const cached = localStorage.getItem("lms_v1_shared_state");
+    const cached = localStorage.getItem('lms_v1_shared_state');
     if (cached) applySharedSnapshot(JSON.parse(cached));
   } catch (e) {}
 
-  // Sync across tabs in same browser
-  window.addEventListener("storage", (event) => {
-    if (event.key === "lms_v1_shared_state" && event.newValue) {
-      try {
-        applySharedSnapshot(JSON.parse(event.newValue));
-      } catch (e) {}
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'lms_v1_shared_state' && event.newValue) {
+      try { applySharedSnapshot(JSON.parse(event.newValue)); } catch (e) {}
     }
   });
 
-  // Real-time Firestore listener across all devices & browsers
-  let lastAppliedUpdatedAt = 0;
-  try {
-    const cachedRaw = localStorage.getItem("lms_v1_shared_state");
-    if (cachedRaw) {
-      const parsedCache = JSON.parse(cachedRaw);
-      if (parsedCache && parsedCache.updatedAt) lastAppliedUpdatedAt = parsedCache.updatedAt;
-    }
-  } catch (e) {}
-
-  function attachRealtimeListener() {
-    onSnapshot(sharedDocRef, (snapshot) => {
-      if (snapshot.exists()) {
-        const remote = snapshot.data();
-        if (!remote.updatedAt || remote.updatedAt >= lastAppliedUpdatedAt) {
-          lastAppliedUpdatedAt = remote.updatedAt || Date.now();
-          applySharedSnapshot(remote);
-        }
-      }
-    });
-  }
-
   onAuthStateChanged(auth, (user) => {
-  if (user) {
-    attachRealtimeListener();
-  }
-});
+    activeUser = user || null;
+    if (stopSharedListener) { stopSharedListener(); stopSharedListener = null; }
+    if (stopSubmissionListener) { stopSubmissionListener(); stopSubmissionListener = null; }
+    if (!user) return;
+    stopSharedListener = onSnapshot(sharedDocRef, (snapshot) => {
+      if (snapshot.exists()) applySharedSnapshot(snapshot.data());
+    }, (err) => { console.error('Shared LMS read failed:', err); showToast('Could not load shared LMS content. Check Firestore Rules.', 'error'); });
+    attachSubmissionListener(user);
+  });
 </script>
 
 <script>
@@ -4366,55 +4442,33 @@ import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/f
     }
   }
 
-  // Wrap key mutating functions so changes automatically sync via localStorage + Firestore
-  const _origSaveNotice = saveNotice;
-  saveNotice = function() {
-    _origSaveNotice();
-    if (window.pushSharedStateToCloud) window.pushSharedStateToCloud();
-  };
-
+  // Keep the existing UI. Student files are stored in their own protected Firestore records.
   const _origMarkItemCompleted = markItemCompleted;
   markItemCompleted = function() {
     _origMarkItemCompleted();
     awardStudyXp(25);
   };
 
-  const _origSubmitAssignmentFile = submitAssignmentFile;
-  submitAssignmentFile = function(index, inputEl) {
-    const file = inputEl.files?.[0];
-    if (file && file.size <= 1500000) {
-      const reader = new FileReader();
-      reader.onload = function() {
-        appState.assignments[index].fileDataUrl = reader.result;
-        appState.assignments[index].fileType = file.type;
-        _origSubmitAssignmentFile(index, inputEl);
-        awardStudyXp(30);
-      };
-      reader.readAsDataURL(file);
-    } else {
-      _origSubmitAssignmentFile(index, inputEl);
-      awardStudyXp(30);
-    }
-  };
-
   const _origRenderAssignments = renderAssignments;
   renderAssignments = function() {
     _origRenderAssignments();
     const isAdmin = appState.currentUser.role === 'admin';
-    if (!isAdmin) return;
     const cards = document.querySelectorAll('#assignments-list > div');
+    if (!isAdmin) return;
     appState.assignments.forEach((asg, idx) => {
-      if (asg.fileDataUrl && cards[idx]) {
-        const btnWrap = cards[idx].querySelector('div.flex.items-center.gap-2.shrink-0.flex-wrap');
-        if (btnWrap && !btnWrap.querySelector('.view-sub-file-btn')) {
-          const viewBtn = document.createElement('button');
-          viewBtn.type = 'button';
-          viewBtn.className = 'view-sub-file-btn px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer';
-          viewBtn.textContent = '👁️ View File';
-          viewBtn.onclick = () => previewSubmittedAssignmentFile(idx);
-          btnWrap.prepend(viewBtn);
-        }
-      }
+      const matches = (window.lmsAdminSubmissions || []).filter(sub => sub.assignmentId === asg.id);
+      if (!matches.length || !cards[idx]) return;
+      const btnWrap = cards[idx].querySelector('div.flex.items-center.gap-2.shrink-0.flex-wrap');
+      if (!btnWrap) return;
+      matches.forEach((sub) => {
+        const subIndex = (window.lmsAdminSubmissions || []).indexOf(sub);
+        const viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'view-sub-file-btn px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer';
+        viewBtn.textContent = `👁️ ${sub.studentName || sub.email || 'View submission'}`;
+        viewBtn.onclick = () => previewSubmittedAssignmentFile(subIndex);
+        btnWrap.prepend(viewBtn);
+      });
     });
   };
 
