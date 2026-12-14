@@ -3778,6 +3778,10 @@ document.getElementById('register-form').addEventListener('submit', async functi
                 renderPapers();
             }
 
+            // Save newly published lessons, notes and papers to the shared Firestore document.
+            // Only the authenticated admin is allowed to write this document by Firestore Rules.
+            if (window.pushSharedStateToCloud) window.pushSharedStateToCloud();
+
             closeAddContentModal();
             showToast('New content published to students!', 'success');
         });
