@@ -3778,10 +3778,17 @@ document.getElementById('register-form').addEventListener('submit', async functi
                 renderPapers();
             }
 
-            // Save newly published lessons, notes and papers to the shared Firestore document.
-            // Only the authenticated admin is allowed to write this document by Firestore Rules.
-            if (window.pushSharedStateToCloud) window.pushSharedStateToCloud();
-
+            // Immediately request a Firestore sync after changing shared admin content.
+            // The module-level sync listener also observes this form; the save debounce
+            // prevents duplicate writes while this direct call avoids relying on it alone.
+            if (appState.currentUser && appState.currentUser.role === 'admin') {
+                if (typeof window.pushSharedStateToCloud === 'function') {
+                    window.pushSharedStateToCloud();
+                } else {
+                    console.error('LMS cloud sync is not ready when content was published.');
+                    showToast('Cloud sync is not ready. Please reload and try again.', 'error');
+                }
+            }
             closeAddContentModal();
             showToast('New content published to students!', 'success');
         });
@@ -4096,8 +4103,12 @@ import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from 
   window.pushSharedStateToCloud = function() {
     if (isApplyingRemoteSync) return;
     // Only the trusted admin may publish global LMS content/state.
-    if (!activeUser || activeUser.uid !== ADMIN_UID) {
+    // Firebase Auth may have completed sign-in just before its state observer runs.
+    // Prefer auth.currentUser so an immediate admin publish is not treated as local-only.
+    const publishingUser = auth.currentUser || activeUser;
+    if (!publishingUser || publishingUser.uid !== ADMIN_UID) {
       try { localStorage.setItem("lms_v1_shared_state", JSON.stringify(serializeSharedState())); } catch (e) {}
+      console.warn('Shared LMS state kept locally because the signed-in account is not the configured admin.');
       return;
     }
     const payload = serializeSharedState();
