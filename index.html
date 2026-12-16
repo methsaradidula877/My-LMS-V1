@@ -3721,7 +3721,7 @@ document.getElementById('register-form').addEventListener('submit', async functi
             modal.classList.remove('flex');
         }
 
-        document.getElementById('add-content-form').addEventListener('submit', function(e) {
+        document.getElementById('add-content-form').addEventListener('submit', async function(e) {
             e.preventDefault();
             const type = document.getElementById('add-content-type').value;
             const name = document.getElementById('add-content-name').value.trim();
@@ -3778,19 +3778,21 @@ document.getElementById('register-form').addEventListener('submit', async functi
                 renderPapers();
             }
 
-            // Immediately request a Firestore sync after changing shared admin content.
-            // The module-level sync listener also observes this form; the save debounce
-            // prevents duplicate writes while this direct call avoids relying on it alone.
-            if (appState.currentUser && appState.currentUser.role === 'admin') {
-                if (typeof window.pushSharedStateToCloud === 'function') {
-                    window.pushSharedStateToCloud();
-                } else {
-                    console.error('LMS cloud sync is not ready when content was published.');
-                    showToast('Cloud sync is not ready. Please reload and try again.', 'error');
+            // Do not report success until Firestore confirms that the content was saved.
+            try {
+                if (typeof window.pushSharedStateToCloud !== 'function') {
+                    throw new Error('Firebase sync is not ready. Reload the page and try again.');
                 }
+                const cloudResult = await window.pushSharedStateToCloud();
+                if (!cloudResult || cloudResult.ok !== true) {
+                    throw new Error(cloudResult?.message || 'Cloud save was not confirmed.');
+                }
+                closeAddContentModal();
+                showToast('Content saved to the cloud and published!', 'success');
+            } catch (syncError) {
+                console.error('Content publish / Firestore save failed:', syncError);
+                showToast('Cloud save failed: ' + (syncError.message || 'Unknown Firebase error'), 'error');
             }
-            closeAddContentModal();
-            showToast('New content published to students!', 'success');
         });
 
         function extractYouTubeId(url) {
@@ -4021,7 +4023,7 @@ import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from 
   const sharedDocRef = doc(db, "lms_v1_shared", "main_state");
   const submissionsRef = collection(db, "lms_v1_submissions");
   let isApplyingRemoteSync = false;
-  let saveDebounceTimer = null;
+  let cloudSaveQueue = Promise.resolve();
   let activeUser = null;
   let stopSharedListener = null;
   let stopSubmissionListener = null;
@@ -4100,24 +4102,51 @@ import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from 
     } finally { isApplyingRemoteSync = false; }
   }
 
-  window.pushSharedStateToCloud = function() {
-    if (isApplyingRemoteSync) return;
-    // Only the trusted admin may publish global LMS content/state.
-    // Firebase Auth may have completed sign-in just before its state observer runs.
-    // Prefer auth.currentUser so an immediate admin publish is not treated as local-only.
-    const publishingUser = auth.currentUser || activeUser;
-    if (!publishingUser || publishingUser.uid !== ADMIN_UID) {
-      try { localStorage.setItem("lms_v1_shared_state", JSON.stringify(serializeSharedState())); } catch (e) {}
-      console.warn('Shared LMS state kept locally because the signed-in account is not the configured admin.');
-      return;
+  function removeUndefinedValues(value) {
+    if (Array.isArray(value)) return value.map(removeUndefinedValues);
+    if (value && typeof value === 'object' && !(value instanceof Date)) {
+      const clean = {};
+      Object.entries(value).forEach(([key, child]) => {
+        if (child !== undefined && typeof child !== 'function') clean[key] = removeUndefinedValues(child);
+      });
+      return clean;
     }
-    const payload = serializeSharedState();
-    try { localStorage.setItem("lms_v1_shared_state", JSON.stringify(payload)); } catch (e) {}
-    clearTimeout(saveDebounceTimer);
-    saveDebounceTimer = setTimeout(async () => {
-      try { await setDoc(sharedDocRef, payload, { merge: true }); }
-      catch (err) { console.error('LMS cloud save failed:', err); showToast('Cloud save failed. Check Firebase Rules.', 'error'); }
-    }, 150);
+    return value;
+  }
+
+  window.pushSharedStateToCloud = async function() {
+    if (isApplyingRemoteSync) return { ok: true, skipped: true };
+
+    // Use Firebase's authenticated user as the source of truth, never the UI role.
+    const publishingUser = auth.currentUser;
+    if (!publishingUser) {
+      const error = new Error('Firebase authentication is not ready. Sign out, sign in again, and retry.');
+      error.code = 'auth/no-current-user';
+      throw error;
+    }
+    if (publishingUser.uid !== ADMIN_UID) {
+      const error = new Error('The signed-in Firebase UID is not the configured LMS admin UID.');
+      error.code = 'lms/not-admin';
+      throw error;
+    }
+
+    const payload = removeUndefinedValues(serializeSharedState());
+    try { localStorage.setItem('lms_v1_shared_state', JSON.stringify(payload)); } catch (storageError) {
+      console.warn('Could not update local LMS cache:', storageError);
+    }
+
+    // Serialize writes so rapid clicks or other admin actions cannot cancel or race saves.
+    cloudSaveQueue = cloudSaveQueue.then(() => setDoc(sharedDocRef, payload, { merge: true }));
+    try {
+      await cloudSaveQueue;
+      console.info('LMS Firestore save confirmed:', { path: 'lms_v1_shared/main_state', uid: publishingUser.uid, updatedAt: payload.updatedAt });
+      return { ok: true, updatedAt: payload.updatedAt };
+    } catch (err) {
+      console.error('LMS cloud save failed:', { code: err?.code, message: err?.message, error: err });
+      // Keep the queue usable after a failed write.
+      cloudSaveQueue = Promise.resolve();
+      throw new Error((err?.code ? err.code + ': ' : '') + (err?.message || 'Firestore write failed'));
+    }
   };
 
   async function saveStudentSubmission(index, file) {
@@ -4536,7 +4565,7 @@ import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from 
   }
 
   // Sync after adding content, quizzes, assignments, or chat messages
-  ['add-content-form', 'add-quiz-form', 'add-assignment-form', 'chat-form'].forEach(formId => {
+  ['add-quiz-form', 'add-assignment-form', 'chat-form'].forEach(formId => {
     const formEl = document.getElementById(formId);
     if (formEl) {
       formEl.addEventListener('submit', () => {
