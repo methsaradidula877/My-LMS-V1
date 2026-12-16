@@ -4136,7 +4136,9 @@ import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from 
     }
 
     // Serialize writes so rapid clicks or other admin actions cannot cancel or race saves.
-    cloudSaveQueue = cloudSaveQueue.then(() => setDoc(sharedDocRef, payload, { merge: true }));
+    cloudSaveQueue = cloudSaveQueue.catch(() => undefined).then(() =>
+      setDoc(sharedDocRef, payload, { merge: true })
+    );
     try {
       await cloudSaveQueue;
       console.info('LMS Firestore save confirmed:', { path: 'lms_v1_shared/main_state', uid: publishingUser.uid, updatedAt: payload.updatedAt });
@@ -4145,7 +4147,9 @@ import { getFirestore, doc, setDoc, onSnapshot, collection, query, where } from 
       console.error('LMS cloud save failed:', { code: err?.code, message: err?.message, error: err });
       // Keep the queue usable after a failed write.
       cloudSaveQueue = Promise.resolve();
-      throw new Error((err?.code ? err.code + ': ' : '') + (err?.message || 'Firestore write failed'));
+      const saveError = new Error((err?.code ? err.code + ': ' : '') + (err?.message || 'Firestore write failed'));
+      saveError.code = err?.code || 'firestore/write-failed';
+      throw saveError;
     }
   };
 
